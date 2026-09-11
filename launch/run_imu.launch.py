@@ -1,0 +1,75 @@
+"""Launch hipnuc IMU node."""
+import os
+import yaml
+from launch import LaunchDescription
+import launch_ros.actions
+from launch.actions import DeclareLaunchArgument, OpaqueFunction
+from launch.substitutions import LaunchConfiguration
+
+configurable_parameters = [
+    {'name': 'serial_port',          'default': '/dev/ttyUSB0',           'description': 'IMU serial port'},
+    {'name': 'baud_rate',            'default': '460800',                 'description': 'serial baud rate'},
+    {'name': 'frame_id',             'default': 'imu_head_link',          'description': 'IMU frame id'},
+    {'name': 'imu_switch',           'default': 'true',                   'description': 'enable IMU topic'},
+    {'name': 'imu_topic',            'default': '/imu_head_data',         'description': 'IMU topic name'},
+    {'name': 'euler_switch',         'default': 'true',                   'description': 'enable euler topic'},
+    {'name': 'euler_topic',          'default': '/imu_head_euler_data',   'description': 'euler topic name'},
+    {'name': 'magnetic_switch',      'default': 'false',                  'description': 'enable magnetic topic'},
+    {'name': 'magnetic_topic',       'default': '/imu_head_magnetic_data','description': 'magnetic topic name'},
+    {'name': 'temperature_switch',   'default': 'false',                  'description': 'enable temperature topic'},
+    {'name': 'temperature_topic',    'default': '/imu_head_temp_data',    'description': 'temperature topic name'},
+    {'name': 'pressure_switch',      'default': 'false',                  'description': 'enable pressure topic'},
+    {'name': 'pressure_topic',       'default': '/imu_head_pressure_data','description': 'pressure topic name'},
+    {'name': 'config_file',          'default': "''",                     'description': 'yaml config file'},
+    {'name': 'log_level',            'default': 'info',                   'description': 'debug log level [DEBUG|INFO|WARN|ERROR|FATAL]'},
+    {'name': 'output',               'default': 'screen',                 'description': 'pipe node output [screen|log]'},
+]
+
+_LAUNCH_ONLY_PARAMS = {'config_file', 'log_level', 'output'}
+
+
+def declare_configurable_parameters(parameters):
+    return [DeclareLaunchArgument(param['name'], default_value=param['default'], description=param['description']) for param in parameters]
+
+
+def set_configurable_parameters(parameters):
+    return dict([(param['name'], LaunchConfiguration(param['name'])) for param in parameters])
+
+
+def yaml_to_dict(path_to_yaml):
+    with open(path_to_yaml, 'r') as f:
+        data = yaml.load(f, Loader=yaml.SafeLoader) or {}
+    if not isinstance(data, dict):
+        return data
+    if 'IMU_publisher' in data and isinstance(data['IMU_publisher'], dict):
+        node_cfg = data['IMU_publisher']
+        return node_cfg.get('ros__parameters', node_cfg)
+    return data.get('ros__parameters', data)
+
+
+def launch_setup(context, params, param_name_suffix=''):
+    _config_file = LaunchConfiguration('config_file' + param_name_suffix).perform(context)
+    params_from_file = {} if _config_file == "''" else yaml_to_dict(_config_file)
+    node_params = {name: value for name, value in params.items() if name not in _LAUNCH_ONLY_PARAMS}
+
+    _output = LaunchConfiguration('output' + param_name_suffix)
+    if os.getenv('ROS_DISTRO') == 'foxy':
+        _output = context.perform_substitution(_output)
+
+    return [
+        launch_ros.actions.Node(
+            package='hipnuc_imu',
+            executable='talker',
+            name='IMU_publisher',
+            parameters=[node_params, params_from_file],
+            output=_output,
+            arguments=['--ros-args', '--log-level', LaunchConfiguration('log_level' + param_name_suffix)],
+            emulate_tty=True,
+        )
+    ]
+
+
+def generate_launch_description():
+    return LaunchDescription(declare_configurable_parameters(configurable_parameters) + [
+        OpaqueFunction(function=launch_setup, kwargs={'params': set_configurable_parameters(configurable_parameters)})
+    ])
