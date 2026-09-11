@@ -7,7 +7,7 @@ from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
 
 configurable_parameters = [
-    {'name': 'serial_port',          'default': '/dev/ttyUSB0',           'description': 'IMU serial port'},
+    {'name': 'serial_port',          'default': '/dev/head_imu',           'description': 'IMU serial port'},
     {'name': 'baud_rate',            'default': '460800',                 'description': 'serial baud rate'},
     {'name': 'frame_id',             'default': 'imu_head_link',          'description': 'IMU frame id'},
     {'name': 'imu_switch',           'default': 'true',                   'description': 'enable IMU topic'},

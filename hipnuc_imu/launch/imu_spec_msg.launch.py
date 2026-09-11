@@ -19,10 +19,10 @@ def generate_launch_description():
             parameters=[config],
             output='screen',
             ),
-        # Node(
-        #     package='hipnuc_imu',
-        #     executable='listener',
-        #     output='screen'
-        #     ),
+        Node(
+            package='hipnuc_imu',
+            executable='listener',
+            output='screen'
+            ),
         ])
 
