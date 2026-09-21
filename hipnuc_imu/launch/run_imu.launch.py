@@ -27,6 +27,10 @@ configurable_parameters = [
     {'name': 'publish_tf',           'default': 'false',                  'description': 'publish IMU orientation TF'},
     {'name': 'tf_parent_frame',      'default': 'world',                  'description': 'parent frame for IMU orientation TF'},
     {'name': 'tf_child_frame_id',    'default': '',                       'description': 'TF child frame (empty uses frame_id)'},
+    {'name': 'wait_for_device_timeout', 'default': '-1.0', 'description': 'Initial wait for valid IMU data in seconds; -1 waits forever'},
+    {'name': 'reconnect_timeout', 'default': '6.0', 'description': 'Delay in seconds before each reconnection attempt'},
+    {'name': 'reconnect_attempts', 'default': '-1', 'description': 'Retries per disconnect: -1 unlimited, 0 exit immediately'},
+    {'name': 'data_timeout', 'default': '2.0', 'description': 'Seconds without valid IMU data before disconnect'},
 ]
 
 _LAUNCH_ONLY_PARAMS = {'config_file', 'log_level', 'output'}
@@ -56,6 +60,9 @@ def launch_setup(context, params, param_name_suffix=''):
     params_from_file = {} if _config_file == "''" else yaml_to_dict(_config_file)
     node_params = {name: value for name, value in params.items() if name not in _LAUNCH_ONLY_PARAMS}
 
+    for name in ('wait_for_device_timeout', 'reconnect_timeout', 'data_timeout'):
+        node_params[name] = ParameterValue(params[name], value_type=float)
+    node_params['reconnect_attempts'] = ParameterValue(params['reconnect_attempts'], value_type=int)
     node_params['tf_child_frame_id'] = ParameterValue(params['tf_child_frame_id'], value_type=str)
 
     _output = LaunchConfiguration('output' + param_name_suffix)

@@ -90,3 +90,35 @@ ros2 launch hipnuc_imu run_imu.launch.py publish_tf:=true tf_parent_frame:=world
 ```bash
 ros2 run hipnuc_imu talker --ros-args -p publish_tf:=true -p tf_parent_frame:=world -p frame_id:=imu_head_link -r /tf:=/imu_tf
 ```
+
+### 串口断线检测与重连（hipnuc_imu）
+
+驱动始终打开配置中的 `serial_port`，每次重连重新解析该路径。推荐用 udev rules
+提供固定名称（例如 `/dev/head_imu`）。如果配置的是 `/dev/ttyUSB0`，
+拔插后变成 `/dev/ttyUSB1`，驱动会对原路径报错并重试，不自动搜索其他设备。
+路径被其他设备复用时不能仅凭路径识别物理设备，因此固定名称更可靠。
+
+参数可通过 `run_imu.launch.py` 或 YAML 配置：
+
+- `wait_for_device_timeout`：首次启动等待有效 IMU 数据的总时限，单位秒，
+  默认 `-1.0` 无限等待；`0.0` 立即超时退出，正数到期报错退出。
+  首次等待独立于断线后的重试次数。
+- `reconnect_timeout`：每次尝试前的等待时间，单位秒，默认 `6.0`，必须大于零。
+  断线后的第一次重试也等待此间隔；首次启动立即尝试打开。
+- `reconnect_attempts`：每次断线后的重试上限，默认 `-1` 无限重试；
+  `0` 断线即退出，不尝试重新打开；`3` 最多重新打开三次，
+  全部失败后报错并以状态码 1 退出。收到有效 IMU 帧后清零，下次断线重新计数。
+- `data_timeout`：连续收不到有效 IMU 帧的超时，单位秒，默认 `2.0`，
+  必须大于零，应大于设备正常输出间隔。无数据或持续无效数据均触发报错和断线处理。
+
+串口挂断、读错误和流结束会立即触发断线处理；静默停止输出由 `data_timeout`
+检测。仅打开串口不算连接成功，必须收到有效的 0x83 或 0x91 IMU 帧。
+重连打开后无有效数据也算该次失败，不会清零重试次数。
+超时使用单调时钟，不受 ROS 仿真时间影响。Ctrl-C 可中断等待。
+
+示例：
+
+```bash
+ros2 launch hipnuc_imu run_imu.launch.py serial_port:=/dev/head_imu \
+  wait_for_device_timeout:=30.0 reconnect_timeout:=1.0 reconnect_attempts:=3 data_timeout:=2.0
+```

@@ -68,6 +68,17 @@ namespace hipnuc_driver
 				this->declare_parameter<std::string>("tf_parent_frame", "world");
 				this->declare_parameter<std::string>("tf_child_frame_id", "");
 
+                wait_for_device_timeout = declare_parameter<double>("wait_for_device_timeout", -1.0);
+                reconnect_timeout = declare_parameter<double>("reconnect_timeout", 6.0);
+                reconnect_attempts = declare_parameter<int>("reconnect_attempts", -1);
+                data_timeout = declare_parameter<double>("data_timeout", 2.0);
+                if (!std::isfinite(wait_for_device_timeout) ||
+                    (wait_for_device_timeout < 0 && wait_for_device_timeout != -1.0) ||
+                    !std::isfinite(reconnect_timeout) || reconnect_timeout <= 0 ||
+                    !std::isfinite(data_timeout) || data_timeout <= 0 || reconnect_attempts < -1) {
+                    throw std::invalid_argument("Invalid connection parameters: wait_for_device_timeout must be -1 or >= 0, reconnect_timeout/data_timeout > 0, reconnect_attempts >= -1");
+                }
+
 				this->get_parameter("serial_port", serial_port);
 				this->get_parameter("baud_rate", baud_rate);
 				this->get_parameter("frame_id", frame_id);
@@ -115,6 +126,10 @@ namespace hipnuc_driver
 				RCLCPP_INFO(this->get_logger(), "publish_tf: %d\r\n", publish_tf);
 				RCLCPP_INFO(this->get_logger(), "tf_parent_frame: %s\r\n", tf_parent_frame.c_str());
 				RCLCPP_INFO(this->get_logger(), "tf_child_frame_id: %s\r\n", tf_child_frame_id.c_str());
+                RCLCPP_INFO(this->get_logger(), "wait_for_device_timeout: %g", wait_for_device_timeout);
+                RCLCPP_INFO(this->get_logger(), "reconnect_timeout: %g", reconnect_timeout);
+                RCLCPP_INFO(this->get_logger(), "reconnect_attempts: %d", reconnect_attempts);
+                RCLCPP_INFO(this->get_logger(), "data_timeout: %g", data_timeout);
 				
 				imu_pub = this->create_publisher<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS());
 				euler_pub = this->create_publisher<geometry_msgs::msg::Vector3Stamped>(euler_topic, rclcpp::SensorDataQoS());
@@ -122,13 +137,6 @@ namespace hipnuc_driver
 				temp_pub = this->create_publisher<sensor_msgs::msg::Temperature>(temperature_topic, rclcpp::SensorDataQoS());
 				pressure_pub = this->create_publisher<sensor_msgs::msg::FluidPressure>(pressure_topic, rclcpp::SensorDataQoS());
 				
-				fd = open_ttyport(serial_port, baud_rate);
-
-				if (fd < 0) {
-					RCLCPP_ERROR(this->get_logger(), "Failed to open serial port: %s", serial_port.c_str());
-					return;
-				}
-
 				running.store(true);
 				reader_thread = std::thread([this]() {this->read_loop(); });
 			}
@@ -147,42 +155,98 @@ namespace hipnuc_driver
 			}
 
 		private: 
-			void read_loop()
-			{
-				struct pollfd p{};
-				p.fd = fd;
-				p.events = POLLIN;
+            using SteadyClock = std::chrono::steady_clock;
 
-				while(rclcpp::ok() && running.load())
-				{
-					int rpoll = poll(&p, 1, 2);
-					if (rpoll == 0)
-						continue;
-					
-					if (rpoll < 0) {
-						if (errno == EINTR) 
-							continue;
+            bool active() const { return rclcpp::ok() && running.load(); }
 
-						RCLCPP_ERROR(this->get_logger(), "poll() failed: %s", std::strerror(errno));
-						break;
-					}
+            void fail(const char *reason)
+            {
+                RCLCPP_ERROR(get_logger(), "%s: %s; exiting node", serial_port.c_str(), reason);
+                failed.store(true);
+                running.store(false);
+                rclcpp::shutdown();
+            }
 
-					if (!(p.revents & POLLIN))
-						continue;
+            void disconnect(const std::string &reason)
+            {
+                RCLCPP_ERROR(get_logger(), "Serial device %s disconnected: %s",
+                             serial_port.c_str(), reason.c_str());
+                if (fd >= 0) close(fd);
+                fd = -1;
+            }
 
-					int n = read(fd, buf, sizeof(buf));
-					if (n < 0) {
-						if (errno == EAGAIN || errno == EWOULDBLOCK) 
-							continue;
+            void read_loop()
+            {
+                const auto startup = SteadyClock::now();
+                auto next_attempt = startup;
+                auto last_frame = startup;
+                bool ever_connected = false;
+                bool confirmed = false;
+                int attempts = 0;
+                while (active()) {
+                    const auto now = SteadyClock::now();
+                    if (!ever_connected && wait_for_device_timeout >= 0 &&
+                        std::chrono::duration<double>(now - startup).count() >= wait_for_device_timeout) {
+                        fail("wait_for_device_timeout expired before receiving valid IMU data");
+                        break;
+                    }
+                    if (fd < 0) {
+                        if (ever_connected && reconnect_attempts >= 0 && attempts >= reconnect_attempts) {
+                            fail("reconnect_attempts exhausted");
+                            break;
+                        }
+                        if (now < next_attempt) {
+                            std::this_thread::sleep_for(20ms);
+                            continue;
+                        }
+                        if (ever_connected) {
+                            if (reconnect_attempts >= 0) ++attempts;
+                            RCLCPP_INFO(get_logger(), "Reconnecting to configured serial port %s (attempt %d, limit %d)",
+                                        serial_port.c_str(), attempts, reconnect_attempts);
+                        }
+                        fd = open_ttyport(serial_port, baud_rate);
+                        next_attempt = SteadyClock::now() +
+                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        if (fd < 0) continue;
+                        raw = {};
+                        imu_msg = decltype(imu_msg)();
+                        magnetic_msg = decltype(magnetic_msg)();
+                        euler_msg = decltype(euler_msg)();
+                        temp_msg = decltype(temp_msg)();
+                        pre_msg = decltype(pre_msg)();
+                        confirmed = false;
+                        last_frame = SteadyClock::now();
+                    }
 
-						RCLCPP_ERROR(this->get_logger(), "read() failed: %s", std::strerror(errno));
-						break;
-					}
-
-					if (n == 0) {
-						std::this_thread::sleep_for(10ms);
-						continue;
-					}
+                    if (std::chrono::duration<double>(SteadyClock::now() - last_frame).count() >= data_timeout) {
+                        disconnect("no valid IMU data within data_timeout");
+                        next_attempt = SteadyClock::now() +
+                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        continue;
+                    }
+                    struct pollfd p{};
+                    p.fd = fd;
+                    p.events = POLLIN;
+                    int rpoll = poll(&p, 1, 20);
+                    std::string error;
+                    if (rpoll < 0 && errno != EINTR) error = std::strerror(errno);
+                    if (rpoll > 0 && (p.revents & (POLLERR | POLLHUP | POLLNVAL)))
+                        error = "poll reported hangup/error (device unplugged)";
+                    if (!error.empty()) {
+                        disconnect(error);
+                        next_attempt = SteadyClock::now() +
+                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        continue;
+                    }
+                    if (rpoll <= 0 || !(p.revents & POLLIN)) continue;
+                    int n = read(fd, buf, sizeof(buf));
+                    if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
+                    if (n <= 0) {
+                        disconnect(n == 0 ? "end of serial stream" : std::strerror(errno));
+                        next_attempt = SteadyClock::now() +
+                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        continue;
+                    }
 
 					for (int i = 0; i < n; i++) {
 						int rev = hipnuc_input(&raw, buf[i]);
@@ -295,6 +359,15 @@ namespace hipnuc_driver
                         }
 						else 
 							continue;
+
+                        last_frame = SteadyClock::now();
+                        if (!confirmed) {
+                            RCLCPP_INFO(get_logger(), "Connected to %s: valid IMU data received; retry count reset",
+                                        serial_port.c_str());
+                            confirmed = true;
+                            ever_connected = true;
+                            attempts = 0;
+                        }
 
                         if (tf_broadcaster) {
                             geometry_msgs::msg::TransformStamped transform;
@@ -420,7 +493,15 @@ namespace hipnuc_driver
 				return timestamp;
 			}
 
-			int fd = 0;
+			int fd = -1;
+            double wait_for_device_timeout;
+            double reconnect_timeout;
+            double data_timeout;
+            int reconnect_attempts;
+            std::atomic<bool> failed{false};
+        public:
+            bool has_failed() const { return failed.load(); }
+        private:
 			uint8_t buf[BUF_SIZE] = {0};
 
 			std::string serial_port;
@@ -464,10 +545,11 @@ int main(int argc, const char * argv[])
 	rclcpp::init(argc, argv);
 	rclcpp::NodeOptions options;
 	options.use_intra_process_comms(true);
-	rclcpp::spin(std::make_shared<hipnuc_driver::IMUPublisher>(options));
-	rclcpp::shutdown();
-
-	return 0;
+	auto node = std::make_shared<hipnuc_driver::IMUPublisher>(options);
+    rclcpp::spin(node);
+    const bool failed = node->has_failed();
+    if (rclcpp::ok()) rclcpp::shutdown();
+    return failed ? 1 : 0;
 }
 
 #include "rclcpp_components/register_node_macro.hpp"

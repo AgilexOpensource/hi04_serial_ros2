@@ -16,3 +16,7 @@ IMU_publisher:
         publish_tf: false
         tf_parent_frame: "world"
         tf_child_frame_id: ""  # Empty uses frame_id
+        wait_for_device_timeout: -1.0
+        reconnect_timeout: 6.0
+        reconnect_attempts: -1
+        data_timeout: 2.0
