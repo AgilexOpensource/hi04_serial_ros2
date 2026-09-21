@@ -13,5 +13,6 @@ IMU_publisher:
         temperature_topic: "/imu_head_temp_data"
         pressure_switch: FALSE
         pressure_topic: "/imu_head_pressure_data"
-
-
+        publish_tf: false
+        tf_parent_frame: "world"
+        tf_child_frame_id: ""  # Empty uses frame_id

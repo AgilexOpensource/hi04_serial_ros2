@@ -5,6 +5,10 @@
 #include <chrono>
 #include <cerrno>
 #include <cstring>
+#include <cmath>
+#include <stdexcept>
+#include <geometry_msgs/msg/transform_stamped.hpp>
+#include <tf2_ros/transform_broadcaster.h>
 
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/magnetic_field.hpp>
@@ -60,6 +64,9 @@ namespace hipnuc_driver
 				this->declare_parameter<bool>("magnetic_switch", false);
 				this->declare_parameter<bool>("temperature_switch", false);
 				this->declare_parameter<bool>("pressure_switch", false);
+				this->declare_parameter<bool>("publish_tf", false);
+				this->declare_parameter<std::string>("tf_parent_frame", "world");
+				this->declare_parameter<std::string>("tf_child_frame_id", "");
 
 				this->get_parameter("serial_port", serial_port);
 				this->get_parameter("baud_rate", baud_rate);
@@ -74,6 +81,23 @@ namespace hipnuc_driver
 				this->get_parameter("magnetic_switch", magnetic_switch);
 				this->get_parameter("temperature_switch", temperature_switch);
 				this->get_parameter("pressure_switch", pressure_switch);
+				this->get_parameter("publish_tf", publish_tf);
+				this->get_parameter("tf_parent_frame", tf_parent_frame);
+				this->get_parameter("tf_child_frame_id", tf_child_frame_id);
+				if (tf_child_frame_id.empty()) {
+					tf_child_frame_id = frame_id;
+				}
+				if (tf_child_frame_id.empty() || tf_child_frame_id.front() == '/' ||
+					tf_child_frame_id.find_first_of(" \t\r\n\v\f") != std::string::npos) {
+					throw std::invalid_argument("tf_child_frame_id must resolve to a nonempty frame name without a leading slash or whitespace");
+				}
+				if (publish_tf) {
+					if (tf_parent_frame.empty() || tf_child_frame_id == tf_parent_frame ||
+					    tf_parent_frame.front() == '/') {
+						throw std::invalid_argument("TF frames must be nonempty, distinct, and have no leading slash");
+					}
+					tf_broadcaster = std::make_unique<tf2_ros::TransformBroadcaster>(*this);
+				}
 
 				RCLCPP_INFO(this->get_logger(),"serial_port: %s\r\n", serial_port.c_str());
 				RCLCPP_INFO(this->get_logger(), "baud_rate: %d\r\n", baud_rate);
@@ -88,6 +112,9 @@ namespace hipnuc_driver
 				RCLCPP_INFO(this->get_logger(), "magnetic_switch: %d\r\n", magnetic_switch);
 				RCLCPP_INFO(this->get_logger(), "temperature_switch: %d\r\n", temperature_switch);
 				RCLCPP_INFO(this->get_logger(), "pressure_switch: %d\r\n", pressure_switch);
+				RCLCPP_INFO(this->get_logger(), "publish_tf: %d\r\n", publish_tf);
+				RCLCPP_INFO(this->get_logger(), "tf_parent_frame: %s\r\n", tf_parent_frame.c_str());
+				RCLCPP_INFO(this->get_logger(), "tf_child_frame_id: %s\r\n", tf_child_frame_id.c_str());
 				
 				imu_pub = this->create_publisher<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS());
 				euler_pub = this->create_publisher<geometry_msgs::msg::Vector3Stamped>(euler_topic, rclcpp::SensorDataQoS());
@@ -269,6 +296,27 @@ namespace hipnuc_driver
 						else 
 							continue;
 
+                        if (tf_broadcaster) {
+                            geometry_msgs::msg::TransformStamped transform;
+                            transform.header.stamp = imu_msg.header.stamp;
+                            transform.header.frame_id = tf_parent_frame;
+                            transform.child_frame_id = tf_child_frame_id;
+                            // IMU provides orientation only; translation remains zero.
+                            auto q = imu_msg.orientation;
+                            const double norm = std::sqrt(q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w);
+                            if (std::isfinite(norm) && norm > 1e-6) {
+                                q.x /= norm;
+                                q.y /= norm;
+                                q.z /= norm;
+                                q.w /= norm;
+                                transform.transform.rotation = q;
+                                tf_broadcaster->sendTransform(transform);
+                            } else {
+                                RCLCPP_WARN_THROTTLE(this->get_logger(), *this->get_clock(), 5000,
+                                                     "Skipping TF: invalid IMU quaternion");
+                            }
+                        }
+
 						if (imu_switch) {
 							imu_msg.header.frame_id = frame_id;
 							imu_pub->publish(imu_msg);
@@ -388,6 +436,10 @@ namespace hipnuc_driver
 			std::string magnetic_topic;
 			std::string temperature_topic;
 			std::string pressure_topic;
+			bool publish_tf;
+			std::string tf_parent_frame;
+			std::string tf_child_frame_id;
+			std::unique_ptr<tf2_ros::TransformBroadcaster> tf_broadcaster;
 
 			sensor_msgs::msg::Imu imu_msg;
 			sensor_msgs::msg::MagneticField magnetic_msg;

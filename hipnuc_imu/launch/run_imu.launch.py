@@ -5,11 +5,12 @@ from launch import LaunchDescription
 import launch_ros.actions
 from launch.actions import DeclareLaunchArgument, OpaqueFunction
 from launch.substitutions import LaunchConfiguration
+from launch_ros.parameter_descriptions import ParameterValue
 
 configurable_parameters = [
-    {'name': 'serial_port',          'default': '/dev/head_imu',           'description': 'IMU serial port'},
+    {'name': 'serial_port',          'default': '/dev/head_imu',          'description': 'IMU serial port'},
     {'name': 'baud_rate',            'default': '460800',                 'description': 'serial baud rate'},
-    {'name': 'frame_id',             'default': 'imu_head_link',          'description': 'IMU frame id'},
+    {'name': 'frame_id',             'default': 'imu_head',               'description': 'IMU frame id'},
     {'name': 'imu_switch',           'default': 'true',                   'description': 'enable IMU topic'},
     {'name': 'imu_topic',            'default': '/imu_head_data',         'description': 'IMU topic name'},
     {'name': 'euler_switch',         'default': 'true',                   'description': 'enable euler topic'},
@@ -23,6 +24,9 @@ configurable_parameters = [
     {'name': 'config_file',          'default': "''",                     'description': 'yaml config file'},
     {'name': 'log_level',            'default': 'info',                   'description': 'debug log level [DEBUG|INFO|WARN|ERROR|FATAL]'},
     {'name': 'output',               'default': 'screen',                 'description': 'pipe node output [screen|log]'},
+    {'name': 'publish_tf',           'default': 'false',                  'description': 'publish IMU orientation TF'},
+    {'name': 'tf_parent_frame',      'default': 'world',                  'description': 'parent frame for IMU orientation TF'},
+    {'name': 'tf_child_frame_id',    'default': '',                       'description': 'TF child frame (empty uses frame_id)'},
 ]
 
 _LAUNCH_ONLY_PARAMS = {'config_file', 'log_level', 'output'}
@@ -51,6 +55,8 @@ def launch_setup(context, params, param_name_suffix=''):
     _config_file = LaunchConfiguration('config_file' + param_name_suffix).perform(context)
     params_from_file = {} if _config_file == "''" else yaml_to_dict(_config_file)
     node_params = {name: value for name, value in params.items() if name not in _LAUNCH_ONLY_PARAMS}
+
+    node_params['tf_child_frame_id'] = ParameterValue(params['tf_child_frame_id'], value_type=str)
 
     _output = LaunchConfiguration('output' + param_name_suffix)
     if os.getenv('ROS_DISTRO') == 'foxy':
