@@ -16,3 +16,7 @@ IMU_publisher:
         publish_tf: false
         tf_parent_frame: "world"
         tf_child_frame_id: ""  # Empty uses frame_id
+        installation: ""  # Empty: do not configure device. Legacy: "1,0,0,0,1,0,0,0,1"; newer: "24"
+        command_timeout_ms: 2000
+        calibration_save: false  # Explicit opt-in to save level calibration to device Flash
+        command_verification: true  # False: writes only; device execution is unverified

@@ -90,3 +90,125 @@ ros2 launch hipnuc_imu run_imu.launch.py publish_tf:=true tf_parent_frame:=world
 ```bash
 ros2 run hipnuc_imu talker --ros-args -p publish_tf:=true -p tf_parent_frame:=world -p frame_id:=imu_head_link -r /tf:=/imu_tf
 ```
+
+### 串口安装配置和校准服务
+
+安装配置在设备内部执行，不在 ROS 端重复旋转数据。默认 `installation: ""`
+不发送任何启动配置命令，保持原有数据读取行为。请先用 `LOG VERSION`
+确认固件与厂家手册版本：旧版 HI04 使用矩阵，新版使用方向编码，不能混用。
+
+```yaml
+IMU_publisher:
+  ros__parameters:
+    installation: ""  # 已配置设备时保持为空
+    # 旧版默认方向: "1,0,0,0,1,0,0,0,1"
+    # 新版默认方向: "24"
+    command_timeout_ms: 2000
+    calibration_save: false
+```
+
+通过 `config_file:=/绝对路径/config.yaml` 加载，或传入启动参数，例如：
+
+```bash
+ros2 launch hipnuc_imu run_imu.launch.py installation:="24"
+```
+
+矩阵和方向编码模式都会先查询 `LOG USRCONFIG` 的 `URFR=`。矩阵按数值比较
+（容差 1e-5），一致时跳过设置、保存和重启，可每次启动保留相同安装参数。
+不一致时依次设置、`SAVECONFIG`、`REBOOT`，等待 3 秒后重新查询核验。
+查询失败或缺少 URFR 字段时停止配置，不盲写，也不根据矩阵格式推断查询能力。
+实机 HI04M3 APP_VER=167 已确认支持矩阵格式的 URFR 读回。
+安装写入仍要求明确应答；无应答时不继续保存/重启，也不把超时认作成功。
+设备重启会重新建立 6 轴航向零点。启动配置期间不发布数据，失败后禁用数据发布和校准，
+检查日志并重启节点。重启耗时超过 3 秒的设备需要适配等待时间。
+
+节点名默认为 `IMU_publisher`，提供以下 `std_srvs/srv/Trigger` 服务：
+
+```bash
+# 1：航向复位，将当前 yaw 设为零（CONFIG ATT RST 1）
+ros2 service call /IMU_publisher/reset_yaw std_srvs/srv/Trigger '{}'
+# 2：设置相对零点，将当前 pitch/roll 设为零（CONFIG ATT RST 2）
+# 先让头部处于规定的参考姿态并保持静止
+ros2 service call /IMU_publisher/calibrate_level std_srvs/srv/Trigger '{}'
+# 3：自动校平，仅适用于接近水平的小偏差（CONFIG ATT RST 3，约 ±5°）
+ros2 service call /IMU_publisher/auto_level std_srvs/srv/Trigger '{}'
+# 5：取消水平校平，清除相对俯仰/横滚零点（CONFIG ATT RST 5）
+ros2 service call /IMU_publisher/clear_level std_srvs/srv/Trigger '{}'
+# 手动保存当前设备配置到 Flash（SAVECONFIG），不重启设备
+ros2 service call /IMU_publisher/save_config std_srvs/srv/Trigger '{}'
+```
+
+以上 1、2、3、5 是独立操作的命令编号，不是需要依次执行的校准步骤。
+通常先调用 `calibrate_level`，确认效果后调用 `save_config`；不必同时调用其他校平服务。
+`reset_heading` 已更名为 `reset_yaw`，调用方需要同步更新。
+`calibration_save` 默认 false，校平后不自动保存；可手动调用 `save_config`，
+或者设置 `calibration_save:=true`，在 2/3/5 成功后自动发送 `SAVECONFIG`。
+`save_config` 保存设备当前所有可持久化配置，不仅是水平校准；它不会让不支持
+掉电保持的航向复位变为永久零点。掉电保持效果需用实际固件断电重启验证。
+服务成功表示收到设备 `OK`（及按需保存的 `OK`），不是独立测量验证；节点不自动检查
+机器人是否静止、头部是否回零。仍需实机检查角度及四元数/TF 是否一起更新。
+保存失败会明确报告“校准已执行但保存失败”，不会尝试撤销校准。
+
+同一个串口接收线程分离二进制帧与 ASCII 应答，service 等待命令结果；不要另开
+串口工具抢读。超时后设备状态可能不确定，命令通道保持禁用，需检查设备后调用 `reset_command_channel` 或重启节点，
+防止迟到应答误确认下一条指令。CRC 失败的帧不再发布。
+
+协议参考：
+
+[>= v1.7.1](https://download.hipnuc.com/legacy/imu_cum_cn_150_170.pdf)
+
+[v1.55 ~ v1.7.0](https://download.hipnuc.com/products/imu/cum.html)。
+
+#### 安装配置超时的诊断
+
+不要通过交替尝试安装格式判断固件版本：超时并不证明设备未执行命令。
+先不传 `installation` 启动（若使用 YAML，也应清空该字段），再执行只读查询：
+
+```bash
+ros2 launch hipnuc_imu run_imu.launch.py publish_tf:=true magnetic_switch:=true
+# 另一个终端，source 同一工作区后
+ros2 service call /IMU_publisher/get_version std_srvs/srv/Trigger '{}'
+# 仅适用于支持 USRCONFIG 查询的固件
+ros2 service call /IMU_publisher/get_configuration std_srvs/srv/Trigger '{}'
+```
+
+日志包含 `Serial TX`、命令名、实际写入字节数、期间收到的字节/有效 IMU 帧数量、
+完整及未结束的 ASCII 应答。解析支持 CR/LF/CRLF、首尾空白、`ERR`/`ERROR` 及其
+冒号或空格分隔的错误详情；二进制帧不作为 ASCII 应答处理。
+如果持续收到 IMU 帧但 ASCII 为空，应进一步检查设备 RX 接线、命令接口和固件支持，
+不能仅凭能接收数据认定双向通信正常。只读查询超时也会锁定命令通道，需恢复命令通道或重启节点后重试。
+
+启动安装查询会先等待至多 `command_timeout_ms`，争取接收 5 个完整 IMU 帧以同步解析器。
+已收到 OK 但缺少 URFR 的只读查询最多重试 3 次，间隔 200 ms；超时不自动重试，
+不对安装写入、校平或保存命令自动重试。
+
+### 解除串口命令超时锁定
+
+```bash
+ros2 service call /IMU_publisher/reset_command_channel std_srvs/srv/Trigger '{}'
+```
+
+此服务只清除节点内部命令锁定，不发送设备命令、不重启、不保存、不重试先前操作。
+恢复时接收线程继续读取 IMU 数据并丢弃未请求的应答，等待连续 `command_timeout_ms`
+没有 ASCII 输入后解除锁定；最多等待该时间的 3 倍，未稳定则保持锁定并返回失败。
+已解锁时直接成功。此前命令是否执行仍未知，可恢复后通过只读查询检查设备状态。
+无事务编号的串口协议不能完全排除更晚到达的应答，因此该接口不保证物理链路已经恢复。
+启动安装验证失败导致的数据发布禁用不会被此服务解除，仍需检查配置并重启节点。
+
+### 跳过命令执行校验
+
+新增参数 `command_verification` 默认 true，启动时读取，置 false 示例：
+
+```bash
+ros2 launch hipnuc_imu run_imu.launch.py publish_tf:=true magnetic_switch:=true command_verification:=false
+```
+
+关闭后，设置、校平、保存命令仅检查是否完整写入串口，不等待 OK/ERR；每次写入后
+间隔 200 ms。service 的 success 仅表示写入成功，message 会注明执行结果未验证。
+串口写入失败仍返回失败；本地安装参数合法性检查不受影响。
+只读 `get_version` 和 `get_configuration` 仍等待应答，以返回设备真实信息。
+
+关闭校验且 installation 非空时，不查询比较安装参数，也不做重启后读回；每次启动
+直接发送安装设置、保存、重启。因此已设置好安装方式时，可将 installation 留空，
+避免每次保存和重启。命令间隔不保证设备处理完成或所有迟到应答已消失；持久化效果
+仍需实机确认。默认开启校验时保持原有行为。

@@ -19,6 +19,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(std_msgs REQUIRED)
+find_package(std_srvs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
@@ -41,7 +42,7 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(talker src/serial_port.cpp)
-ament_target_dependencies(talker rclcpp geometry_msgs tf2_ros std_msgs sensor_msgs hipnuc_lib_package rclcpp_components)
+ament_target_dependencies(talker rclcpp std_srvs geometry_msgs tf2_ros std_msgs sensor_msgs hipnuc_lib_package rclcpp_components)
 
 set_target_properties(talker PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE

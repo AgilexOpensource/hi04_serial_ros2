@@ -27,6 +27,10 @@ configurable_parameters = [
     {'name': 'publish_tf',           'default': 'false',                  'description': 'publish IMU orientation TF'},
     {'name': 'tf_parent_frame',      'default': 'world',                  'description': 'parent frame for IMU orientation TF'},
     {'name': 'tf_child_frame_id',    'default': '',                       'description': 'TF child frame (empty uses frame_id)'},
+    {'name': 'installation',         'default': '',                       'description': 'Device URFR matrix or code; empty leaves device unchanged'},
+    {'name': 'command_timeout_ms',   'default': '2000',                   'description': 'Serial command timeout in milliseconds'},
+    {'name': 'calibration_save',     'default': 'false',                  'description': 'Save level calibration to device Flash'},
+    {'name': 'command_verification', 'default': 'true',                   'description': 'Verify device command replies and installation readback'},
 ]
 
 _LAUNCH_ONLY_PARAMS = {'config_file', 'log_level', 'output'}
@@ -57,6 +61,7 @@ def launch_setup(context, params, param_name_suffix=''):
     node_params = {name: value for name, value in params.items() if name not in _LAUNCH_ONLY_PARAMS}
 
     node_params['tf_child_frame_id'] = ParameterValue(params['tf_child_frame_id'], value_type=str)
+    node_params['installation'] = ParameterValue(params['installation'], value_type=str)
 
     _output = LaunchConfiguration('output' + param_name_suffix)
     if os.getenv('ROS_DISTRO') == 'foxy':
