@@ -20,3 +20,7 @@ IMU_publisher:
         reconnect_timeout: 6.0
         reconnect_attempts: -1
         data_timeout: 2.0
+        # Right-hand attitude calibration in degrees; local Rz(yaw) Ry(pitch) Rx(roll).
+        imu_install_roll_deg: 0.0
+        imu_install_pitch_deg: 0.0
+        imu_install_yaw_deg: 0.0

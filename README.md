@@ -122,3 +122,38 @@ ros2 run hipnuc_imu talker --ros-args -p publish_tf:=true -p tf_parent_frame:=wo
 ros2 launch hipnuc_imu run_imu.launch.py serial_port:=/dev/head_imu \
   wait_for_device_timeout:=30.0 reconnect_timeout:=1.0 reconnect_attempts:=3 data_timeout:=2.0
 ```
+
+### IMU 安装角校准（0_1_0a1）
+
+新增参数追加在原有 `data_timeout` 参数之后，启动时读取，修改后需重启：
+
+```yaml
+imu_install_roll_deg: 0.0
+imu_install_pitch_deg: 0.0
+imu_install_yaw_deg: 0.0
+```
+
+三个参数分别为施加到输出姿态的 roll、pitch、yaw 校准角，单位为度。
+正值遵循右手定则，校准旋转相对传感器局部坐标轴，
+旋转顺序为 `R = Rz(yaw) * Ry(pitch) * Rx(roll)`。
+参数名和排列位置保持不变；节点及 YAML 默认全零，参数必须为有限数值。
+
+姿态按 `q_world_output = q_world_sensor * q_calibration` 旋转；
+角速度、加速度和磁场按 `v_output = inverse(R) * v_sensor` 转换，
+保证向量与校准后的输出坐标系一致。
+例如原始姿态为零，设置 `imu_install_yaw_deg:=90.0` 后，输出 yaw 为 +90°；
+传感器 X 方向向量在该输出坐标系中为 -Y 方向。
+组合旋转使用四元数相乘，并非将三个欧拉角分别相加。
+这属于固定旋转校准，不是自动将每次启动时的朝向归零。
+
+注意：此定义与此前“安装角取逆补偿”的定义不同；单轴旧配置若要保持相同效果，
+需要反转角度符号。多轴配置需要求原旋转的逆并重新分解 RPY，不能简单全部取负。
+
+IMU、欧拉角、磁场话题及姿态 TF 同步校准，欧拉角话题仍使用弧度。
+`frame_id` 应填写校准后的输出坐标系名称；TF 子坐标系应表示同一物理坐标系。
+本功能仅处理旋转，不补偿安装位置偏移。
+
+```bash
+ros2 launch hipnuc_imu run_imu.launch.py \
+  imu_install_roll_deg:=0.0 imu_install_pitch_deg:=0.0 imu_install_yaw_deg:=90.0
+```

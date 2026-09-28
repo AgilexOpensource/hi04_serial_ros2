@@ -22,6 +22,7 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(tf2 REQUIRED)
 find_package(hipnuc_lib_package REQUIRED)
 find_package(rclcpp_components REQUIRED)
 
@@ -41,7 +42,7 @@ if(BUILD_TESTING)
 endif()
 
 add_executable(talker src/serial_port.cpp)
-ament_target_dependencies(talker rclcpp geometry_msgs tf2_ros std_msgs sensor_msgs hipnuc_lib_package rclcpp_components)
+ament_target_dependencies(talker rclcpp geometry_msgs tf2 tf2_ros std_msgs sensor_msgs hipnuc_lib_package rclcpp_components)
 
 set_target_properties(talker PROPERTIES
     BUILD_WITH_INSTALL_RPATH TRUE

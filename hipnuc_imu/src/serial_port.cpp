@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <tf2_ros/transform_broadcaster.h>
+#include "installation_rotation.hpp"
 
 #include <sensor_msgs/msg/imu.hpp>
 #include <sensor_msgs/msg/magnetic_field.hpp>
@@ -72,6 +73,12 @@ namespace hipnuc_driver
                 reconnect_timeout = declare_parameter<double>("reconnect_timeout", 6.0);
                 reconnect_attempts = declare_parameter<int>("reconnect_attempts", -1);
                 data_timeout = declare_parameter<double>("data_timeout", 2.0);
+                const double install_roll = declare_parameter<double>("imu_install_roll_deg", 0.0);
+                const double install_pitch = declare_parameter<double>("imu_install_pitch_deg", 0.0);
+                const double install_yaw = declare_parameter<double>("imu_install_yaw_deg", 0.0);
+                installation_rotation = InstallationRotation(install_roll, install_pitch, install_yaw);
+                RCLCPP_INFO(get_logger(), "IMU right-hand attitude calibration RPY (degrees): [%g, %g, %g]",
+                            install_roll, install_pitch, install_yaw);
                 if (!std::isfinite(wait_for_device_timeout) ||
                     (wait_for_device_timeout < 0 && wait_for_device_timeout != -1.0) ||
                     !std::isfinite(reconnect_timeout) || reconnect_timeout <= 0 ||
@@ -369,6 +376,13 @@ namespace hipnuc_driver
                             attempts = 0;
                         }
 
+                        // Keep the cached decoder messages in sensor coordinates. HI83 may
+                        // omit fields; rotating that cache would apply calibration repeatedly.
+                        auto imu_msg = this->imu_msg;
+                        auto magnetic_msg = this->magnetic_msg;
+                        auto euler_msg = this->euler_msg;
+                        installation_rotation.apply(imu_msg, magnetic_msg, euler_msg);
+
                         if (tf_broadcaster) {
                             geometry_msgs::msg::TransformStamped transform;
                             transform.header.stamp = imu_msg.header.stamp;
@@ -494,6 +508,7 @@ namespace hipnuc_driver
 			}
 
 			int fd = -1;
+            InstallationRotation installation_rotation;
             double wait_for_device_timeout;
             double reconnect_timeout;
             double data_timeout;
