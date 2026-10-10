@@ -7,6 +7,14 @@
 #include <cstring>
 #include <cmath>
 #include <stdexcept>
+#include <mutex>
+#include <condition_variable>
+#include <sstream>
+#include <algorithm>
+#include <vector>
+#include <cctype>
+#include <atomic>
+#include <std_srvs/srv/trigger.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include "installation_rotation.hpp"
@@ -44,7 +52,6 @@ namespace hipnuc_driver
 {
 	using namespace std::chrono_literals;
 	using namespace std;
-	static hipnuc_raw_t raw;
 
 	class IMUPublisher : public rclcpp::Node
 	{
@@ -137,24 +144,54 @@ namespace hipnuc_driver
                 RCLCPP_INFO(this->get_logger(), "reconnect_timeout: %g", reconnect_timeout);
                 RCLCPP_INFO(this->get_logger(), "reconnect_attempts: %d", reconnect_attempts);
                 RCLCPP_INFO(this->get_logger(), "data_timeout: %g", data_timeout);
+
+                installation = this->declare_parameter<std::string>("installation", "");
+                command_timeout_ms = this->declare_parameter<int>("command_timeout_ms", 2000);
+                calibration_save = this->declare_parameter<bool>("calibration_save", false);
+                command_verification = this->declare_parameter<bool>("command_verification", true);
+                if (command_timeout_ms < 100 || command_timeout_ms > 30000)
+                    throw std::invalid_argument("command_timeout_ms must be 100..30000");
+                validate_installation(installation);
+                RCLCPP_INFO(this->get_logger(), "installation: %s", installation.c_str());
+                RCLCPP_INFO(this->get_logger(), "command_timeout_ms: %d", command_timeout_ms);
+                RCLCPP_INFO(this->get_logger(), "calibration_save: %d", calibration_save);
+                RCLCPP_INFO(this->get_logger(), "command_verification: %d", command_verification);
 				
 				imu_pub = this->create_publisher<sensor_msgs::msg::Imu>(imu_topic, rclcpp::SensorDataQoS());
 				euler_pub = this->create_publisher<geometry_msgs::msg::Vector3Stamped>(euler_topic, rclcpp::SensorDataQoS());
 				magnetic_pub = this->create_publisher<sensor_msgs::msg::MagneticField>(magnetic_topic, rclcpp::SensorDataQoS());
 				temp_pub = this->create_publisher<sensor_msgs::msg::Temperature>(temperature_topic, rclcpp::SensorDataQoS());
 				pressure_pub = this->create_publisher<sensor_msgs::msg::FluidPressure>(pressure_topic, rclcpp::SensorDataQoS());
-				
+
+                configuration_ready.store(installation.empty());
+                install_in_progress.store(!installation.empty());
 				running.store(true);
 				reader_thread = std::thread([this]() {this->read_loop(); });
+                if (!installation.empty()) {
+                    bool port_open = false;
+                    {
+                        std::unique_lock<std::mutex> lock(command_mutex);
+                        port_cv.wait(lock, [this] { return fd >= 0 || !running.load() || failed.load(); });
+                        port_open = running.load() && !failed.load() && fd >= 0;
+                    }
+                    if (port_open)
+                        configure_installation();
+                    install_in_progress.store(false);
+                }
+                if (rclcpp::ok() && !failed.load())
+                    register_services();
 			}
 
 			~IMUPublisher() override
 			{
 				running.store(false);
+                command_cv.notify_all();
+                port_cv.notify_all();
 
 				if (reader_thread.joinable())
 					reader_thread.join();
-				
+
+                std::lock_guard<std::mutex> lock(command_mutex);
 				if (fd >= 0) {
 					close(fd);
 					fd = -1;
@@ -171,15 +208,270 @@ namespace hipnuc_driver
                 RCLCPP_ERROR(get_logger(), "%s: %s; exiting node", serial_port.c_str(), reason);
                 failed.store(true);
                 running.store(false);
+                command_cv.notify_all();
+                port_cv.notify_all();
                 rclcpp::shutdown();
             }
 
             void disconnect(const std::string &reason)
             {
+                std::lock_guard<std::mutex> lock(command_mutex);
                 RCLCPP_ERROR(get_logger(), "Serial device %s disconnected: %s",
                              serial_port.c_str(), reason.c_str());
                 if (fd >= 0) close(fd);
                 fd = -1;
+                command_cv.notify_all();
+            }
+
+            SteadyClock::duration open_retry_delay() const
+            {
+                if (install_in_progress.load()) return std::chrono::milliseconds(200);
+                return std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+            }
+
+            SteadyClock::duration link_loss_delay() const
+            {
+                if (install_in_progress.load()) return SteadyClock::duration::zero();
+                return open_retry_delay();
+            }
+
+            void configure_installation() {
+                std::string detail;
+                // Opening an already-streaming port can begin in the middle of a frame.
+                // Establish decoder synchronization before mixing in a command response.
+                const auto settle_until = std::chrono::steady_clock::now() + std::chrono::milliseconds(command_timeout_ms);
+                while (running.load() && received_frames.load() < 5 &&
+                       std::chrono::steady_clock::now() < settle_until)
+                    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                bool ok = !command_verification || query_installation(detail);
+                if (ok && command_verification && installation_matches(detail)) {
+                    RCLCPP_INFO(get_logger(), "Installation already matches; skipping write, save and reboot");
+                } else if (ok) {
+                    ok = command("CONFIG IMU URFR " + installation, detail) && command("SAVECONFIG", detail);
+                    if (ok) {
+                        // REBOOT need not reply. Drain its response before starting any transaction.
+                        const std::string reboot = "REBOOT\r\n";
+                        {
+                            std::lock_guard<std::mutex> lock(command_mutex);
+                            ok = fd >= 0 && ::write(fd, reboot.data(), reboot.size()) == static_cast<ssize_t>(reboot.size());
+                        }
+                        if (ok) {
+                            std::this_thread::sleep_for(std::chrono::seconds(3));
+                            ok = !command_verification || query_installation(detail);
+                            if (ok && command_verification && !installation_matches(detail)) {
+                                ok = false;
+                                detail = "Installation readback mismatch after reboot: " + detail;
+                            }
+                        }
+                    }
+                }
+                configuration_ready.store(ok);
+                if (!ok) RCLCPP_ERROR(get_logger(), "Installation could not be verified; publishing and calibration disabled: %s", detail.c_str());
+                else RCLCPP_INFO(get_logger(), "%s", command_verification ? "Installation configuration verified" :
+                    "Installation commands written; device execution and persistence NOT verified");
+            }
+
+            bool query_installation(std::string &detail) {
+                for (int attempt = 1; attempt <= 3; ++attempt) {
+                    // Only retry a completed read-only query. A timeout still locks the channel.
+                    if (!command("LOG USRCONFIG", detail)) return false;
+                    if (detail.find("\nURFR=") != std::string::npos) return true;
+                    RCLCPP_WARN(get_logger(), "Incomplete LOG USRCONFIG response (%d/3): %s",
+                                attempt, detail.c_str());
+                    if (attempt < 3) std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                }
+                detail = "LOG USRCONFIG repeatedly returned no URFR field; no installation write attempted: " + detail;
+                return false;
+            }
+
+            bool installation_matches(const std::string &reply) const {
+                const auto start = reply.find("URFR=");
+                if (start == std::string::npos) return false;
+                const auto end = reply.find_first_of("\r\n", start);
+                std::string value = reply.substr(start + 5, end == std::string::npos ? end : end-start-5);
+                value.erase(std::remove_if(value.begin(), value.end(), [](unsigned char c) { return std::isspace(c); }), value.end());
+                if (installation.find(',') == std::string::npos) return value == installation || value == "0" + installation;
+                std::replace(value.begin(), value.end(), ',', ' ');
+                std::string requested = installation;
+                std::replace(requested.begin(), requested.end(), ',', ' ');
+                std::istringstream actual(value), expected(requested);
+                double a, b;
+                for (int i = 0; i < 9; ++i)
+                    if (!(actual >> a) || !(expected >> b) || !std::isfinite(a) || std::abs(a-b)>1e-5) return false;
+                actual >> std::ws;
+                return actual.eof();
+            }
+
+            static void validate_installation(const std::string &value) {
+                if (value.empty()) return;
+                if (value.find(',') == std::string::npos) {
+                    const std::string codes = " 24 35 43 52 125 134 142 153 205 214 240 251 304 315 341 350 402 413 421 430 503 512 520 531 ";
+                    if (codes.find(" " + value + " ") == std::string::npos)
+                        throw std::invalid_argument("installation must be a valid URFR code or rotation matrix");
+                    return;
+                }
+                std::istringstream input(value);
+                double m[9];
+                for (int i = 0; i < 9; ++i) {
+                    if (!(input >> m[i]) || !std::isfinite(m[i]))
+                        throw std::invalid_argument("invalid installation matrix");
+                    if (i < 8 && input.get() != ',')
+                        throw std::invalid_argument("installation requires nine comma-separated numbers");
+                }
+                if (input.peek() != EOF) throw std::invalid_argument("invalid installation suffix");
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j) {
+                        double dot = 0;
+                        for (int k = 0; k < 3; ++k) dot += m[i*3+k]*m[j*3+k];
+                        if (std::abs(dot - (i == j ? 1.0 : 0.0)) > 0.001)
+                            throw std::invalid_argument("installation matrix must be orthonormal");
+                    }
+                double det = m[0]*(m[4]*m[8]-m[5]*m[7])-m[1]*(m[3]*m[8]-m[5]*m[6])+m[2]*(m[3]*m[7]-m[4]*m[6]);
+                if (std::abs(det-1) > 0.001) throw std::invalid_argument("installation must be right-handed");
+            }
+
+            bool command(const std::string &text, std::string &detail) {
+                std::unique_lock<std::mutex> lock(command_mutex);
+                if (command_fault || !running.load() || fd < 0) {
+                    detail = (fd < 0 && running.load() && !command_fault)
+                        ? "Serial port is disconnected"
+                        : "Serial command channel unavailable; call reset_command_channel after checking device";
+                    return false;
+                }
+                RCLCPP_INFO(get_logger(), "Serial TX: %s", text.c_str());
+                const auto rx_start = received_bytes.load();
+                const auto frames_start = received_frames.load();
+                pending = true;
+                ascii_line.clear();
+                response.clear();
+                query_lines.clear();
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(command_timeout_ms);
+                const std::string wire = text + "\r\n";
+                size_t offset = 0;
+                while (offset < wire.size() && std::chrono::steady_clock::now() < deadline) {
+                    const auto n = ::write(fd, wire.data()+offset, wire.size()-offset);
+                    if (n > 0) offset += static_cast<size_t>(n);
+                    else if (n < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK) break;
+                    else { struct pollfd out{fd, POLLOUT, 0}; ::poll(&out, 1, 10); }
+                }
+                if (offset == wire.size() && !command_verification && text.compare(0, 4, "LOG ") != 0) {
+                    pending = false;
+                    detail = "Command [" + text + "] written; device execution NOT verified";
+                    lock.unlock();
+                    // Space consecutive writes while the reader discards unsolicited replies.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                    return true;
+                }
+                const bool got_reply = offset == wire.size() &&
+                    command_cv.wait_until(lock, deadline, [this] {
+                        return !response.empty() || !running.load() || fd < 0;
+                    });
+                pending = false;
+                if (!got_reply || !running.load() || response.empty()) {
+                    command_fault = true; // An untagged late OK must never acknowledge a later command.
+                    detail = "Command [" + text + "] timed out; written=" + std::to_string(offset) +
+                        "/" + std::to_string(wire.size()) + ", received_bytes=" +
+                        std::to_string(received_bytes.load()-rx_start) + ", valid_frames=" +
+                        std::to_string(received_frames.load()-frames_start) +
+                        ", ASCII=[" + query_lines + "], partial=[" + ascii_line +
+                        "]. Device state unknown; call reset_command_channel or restart node before further commands";
+                    if (fd < 0) detail += " Serial port disconnected during the command.";
+                    RCLCPP_ERROR(get_logger(), "%s", detail.c_str());
+                    return false;
+                }
+                detail = "Command [" + text + "]: " + response + query_lines;
+                RCLCPP_INFO(get_logger(), "Serial RX: %s", detail.c_str());
+                return response == "OK";
+            }
+
+            void ascii_byte(uint8_t byte) {
+                std::lock_guard<std::mutex> lock(command_mutex);
+                last_ascii_received = std::chrono::steady_clock::now();
+                if (byte == '\r' || byte == '\n') {
+                    const auto first = ascii_line.find_first_not_of(" \t");
+                    const auto last = ascii_line.find_last_not_of(" \t");
+                    const std::string line = first == std::string::npos ? "" :
+                        ascii_line.substr(first, last-first+1);
+                    if (pending && !line.empty()) {
+                        const auto error_token = [&line](const std::string &prefix) {
+                            return line == prefix || (line.compare(0, prefix.size(), prefix) == 0 &&
+                                (line[prefix.size()] == ':' || line[prefix.size()] == ' '));
+                        };
+                        if (line == "OK" || error_token("ERR") || error_token("ERROR")) {
+                            if (response.empty()) response = line;
+                            command_cv.notify_all();
+                        } else if (query_lines.size() < 4096) query_lines += "\n" + line;
+                    }
+                    ascii_line.clear();
+                } else if ((byte >= 32 && byte <= 126) || byte == '\t') {
+                    if (ascii_line.size() < 512) ascii_line += static_cast<char>(byte);
+                    else ascii_line.clear();
+                } else ascii_line.clear();
+            }
+
+            void add_service(const std::string &name, const std::string &request, bool save_after_success, bool require_configuration = true) {
+                services.push_back(create_service<std_srvs::srv::Trigger>(name,
+                    [this, request, save_after_success, require_configuration](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                                         std::shared_ptr<std_srvs::srv::Trigger::Response> result) {
+                        if (require_configuration && !configuration_ready.load()) {
+                            result->message = "Installation not verified; check configuration and restart node";
+                            return;
+                        }
+                        result->success = command(request, result->message);
+                        if (result->success && save_after_success) {
+                            std::string detail;
+                            result->success = command("SAVECONFIG", detail);
+                            result->message = result->success ? (command_verification ? "Calibration acknowledged and saved" : "Calibration and save commands written; device execution NOT verified") : "Calibration applied but save failed: " + detail;
+                        }
+                    }));
+            }
+
+            void register_services() {
+                services.push_back(create_service<std_srvs::srv::Trigger>("~/reset_command_channel",
+                    [this](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                           std::shared_ptr<std_srvs::srv::Trigger::Response> result) {
+                        std::unique_lock<std::mutex> lock(command_mutex);
+                        if (!running.load() || fd < 0 || pending) {
+                            result->message = "Serial reader unavailable or command in progress";
+                            return;
+                        }
+                        if (!command_fault) {
+                            result->success = true;
+                            result->message = "Command channel is already unlocked";
+                            return;
+                        }
+                        const auto quiet = std::chrono::milliseconds(command_timeout_ms);
+                        const auto started = std::chrono::steady_clock::now();
+                        const auto deadline = started + 3 * quiet;
+                        // Reader continues consuming data; pending=false discards unsolicited replies.
+                        for (;;) {
+                            const auto now = std::chrono::steady_clock::now();
+                            const auto quiet_until = std::max(started, last_ascii_received) + quiet;
+                            if (!running.load()) {
+                                result->message = "Serial reader stopped; channel remains locked";
+                                return;
+                            }
+                            if (now >= quiet_until) break;
+                            if (now >= deadline) {
+                                result->message = "ASCII input did not settle; channel remains locked";
+                                return;
+                            }
+                            command_cv.wait_until(lock, std::min(quiet_until, deadline));
+                        }
+                        response.clear();
+                        query_lines.clear();
+                        ascii_line.clear();
+                        command_fault = false;
+                        result->success = true;
+                        result->message = "Software command lock cleared; previous command outcome is still unknown";
+                    }));
+                add_service("~/get_version", "LOG VERSION", false, false);
+                add_service("~/get_configuration", "LOG USRCONFIG", false, false);
+                add_service("~/reset_yaw", "CONFIG ATT RST 1", false);
+                add_service("~/calibrate_level", "CONFIG ATT RST 2", calibration_save);
+                add_service("~/auto_level", "CONFIG ATT RST 3", calibration_save);
+                add_service("~/clear_level", "CONFIG ATT RST 5", calibration_save);
+                add_service("~/save_config", "SAVECONFIG", false);
             }
 
             void read_loop()
@@ -211,11 +503,25 @@ namespace hipnuc_driver
                             RCLCPP_INFO(get_logger(), "Reconnecting to configured serial port %s (attempt %d, limit %d)",
                                         serial_port.c_str(), attempts, reconnect_attempts);
                         }
-                        fd = open_ttyport(serial_port, baud_rate);
-                        next_attempt = SteadyClock::now() +
-                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
-                        if (fd < 0) continue;
-                        raw = {};
+                        const int opened = open_ttyport(serial_port, baud_rate);
+                        next_attempt = SteadyClock::now() + open_retry_delay();
+                        if (opened < 0) continue;
+                        if (!active()) {
+                            close(opened);
+                            break;
+                        }
+                        {
+                            std::lock_guard<std::mutex> lock(command_mutex);
+                            fd = opened;
+                            raw = {};
+                            ascii_sync_pending = false;
+                            ascii_line.clear();
+                            if (!pending) {
+                                received_bytes.store(0);
+                                received_frames.store(0);
+                            }
+                            port_cv.notify_all();
+                        }
                         imu_msg = decltype(imu_msg)();
                         magnetic_msg = decltype(magnetic_msg)();
                         euler_msg = decltype(euler_msg)();
@@ -225,10 +531,10 @@ namespace hipnuc_driver
                         last_frame = SteadyClock::now();
                     }
 
-                    if (std::chrono::duration<double>(SteadyClock::now() - last_frame).count() >= data_timeout) {
+                    if (!install_in_progress.load() &&
+                        std::chrono::duration<double>(SteadyClock::now() - last_frame).count() >= data_timeout) {
                         disconnect("no valid IMU data within data_timeout");
-                        next_attempt = SteadyClock::now() +
-                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        next_attempt = SteadyClock::now() + link_loss_delay();
                         continue;
                     }
                     struct pollfd p{};
@@ -241,8 +547,7 @@ namespace hipnuc_driver
                         error = "poll reported hangup/error (device unplugged)";
                     if (!error.empty()) {
                         disconnect(error);
-                        next_attempt = SteadyClock::now() +
-                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        next_attempt = SteadyClock::now() + link_loss_delay();
                         continue;
                     }
                     if (rpoll <= 0 || !(p.revents & POLLIN)) continue;
@@ -250,14 +555,26 @@ namespace hipnuc_driver
                     if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) continue;
                     if (n <= 0) {
                         disconnect(n == 0 ? "end of serial stream" : std::strerror(errno));
-                        next_attempt = SteadyClock::now() +
-                            std::chrono::duration_cast<SteadyClock::duration>(std::chrono::duration<double>(reconnect_timeout));
+                        next_attempt = SteadyClock::now() + link_loss_delay();
                         continue;
                     }
 
 					for (int i = 0; i < n; i++) {
+						const bool binary = raw.nbyte != 0;
 						int rev = hipnuc_input(&raw, buf[i]);
-						if (!rev) continue;
+                        ++received_bytes;
+                        if (!binary) {
+                            if (raw.nbyte != 0) {
+                                ascii_sync_pending = false; // 5A A5 starts a binary frame.
+                            } else {
+                                // Hold 5A until the next byte distinguishes a header from ASCII Z.
+                                if (ascii_sync_pending) ascii_byte(0x5a);
+                                ascii_sync_pending = buf[i] == 0x5a;
+                                if (!ascii_sync_pending) ascii_byte(buf[i]);
+                            }
+                        }
+                        if (rev > 0) ++received_frames;
+						if (rev <= 0) continue;
 
                         if (raw.hi83.tag == 0x83)
                         {
@@ -375,6 +692,7 @@ namespace hipnuc_driver
                             ever_connected = true;
                             attempts = 0;
                         }
+                        if (!configuration_ready.load()) continue;
 
                         // Keep the cached decoder messages in sensor coordinates. HI83 may
                         // omit fields; rotating that cache would apply calibration repeatedly.
@@ -457,7 +775,9 @@ namespace hipnuc_driver
 				tty.c_ispeed = baud;
 				tty.c_ospeed = baud;
 
-				tty.c_cflag |= CS8;
+				tty.c_cflag &= ~CSIZE;
+				tty.c_cflag |= CS8 | CLOCAL | CREAD;
+				tty.c_oflag &= ~OPOST; // Preserve command CRLF exactly.
 				tty.c_cflag &= ~PARENB;
 				tty.c_cflag &= ~CSTOPB;
 				tty.c_cflag &= ~CRTSCTS;
@@ -509,6 +829,23 @@ namespace hipnuc_driver
 
 			int fd = -1;
             InstallationRotation installation_rotation;
+            std::atomic<uint64_t> received_bytes{0}, received_frames{0};
+            bool ascii_sync_pending = false;
+            hipnuc_raw_t raw{};
+            std::string installation;
+            int command_timeout_ms = 2000;
+            bool calibration_save = false;
+            bool command_verification = true;
+            std::atomic<bool> configuration_ready{true};
+            std::atomic<bool> install_in_progress{false};
+            std::mutex command_mutex;
+            std::condition_variable command_cv;
+            std::condition_variable port_cv;
+            bool pending = false;
+            bool command_fault = false;
+            std::chrono::steady_clock::time_point last_ascii_received{};
+            std::string response, query_lines, ascii_line;
+            std::vector<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr> services;
             double wait_for_device_timeout;
             double reconnect_timeout;
             double data_timeout;

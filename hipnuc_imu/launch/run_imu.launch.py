@@ -34,6 +34,10 @@ configurable_parameters = [
     {'name': 'imu_install_roll_deg', 'default': '-90.0', 'description': 'Right-hand attitude calibration roll in degrees (sensor-local axes)'},
     {'name': 'imu_install_pitch_deg', 'default': '90.0', 'description': 'Right-hand attitude calibration pitch in degrees (sensor-local axes)'},
     {'name': 'imu_install_yaw_deg', 'default': '0.0', 'description': 'Right-hand attitude calibration yaw in degrees (sensor-local axes)'},
+    {'name': 'installation',         'default': '',                       'description': 'Device URFR matrix or code; empty leaves device unchanged'},
+    {'name': 'command_timeout_ms',   'default': '2000',                   'description': 'Serial command timeout in milliseconds'},
+    {'name': 'calibration_save',     'default': 'false',                  'description': 'Save level calibration to device Flash'},
+    {'name': 'command_verification', 'default': 'true',                   'description': 'Verify device command replies and installation readback'},
 ]
 
 _LAUNCH_ONLY_PARAMS = {'config_file', 'log_level', 'output'}
@@ -67,7 +71,11 @@ def launch_setup(context, params, param_name_suffix=''):
                  'imu_install_roll_deg', 'imu_install_pitch_deg', 'imu_install_yaw_deg'):
         node_params[name] = ParameterValue(params[name], value_type=float)
     node_params['reconnect_attempts'] = ParameterValue(params['reconnect_attempts'], value_type=int)
+    node_params['command_timeout_ms'] = ParameterValue(params['command_timeout_ms'], value_type=int)
+    node_params['calibration_save'] = ParameterValue(params['calibration_save'], value_type=bool)
+    node_params['command_verification'] = ParameterValue(params['command_verification'], value_type=bool)
     node_params['tf_child_frame_id'] = ParameterValue(params['tf_child_frame_id'], value_type=str)
+    node_params['installation'] = ParameterValue(params['installation'], value_type=str)
 
     _output = LaunchConfiguration('output' + param_name_suffix)
     if os.getenv('ROS_DISTRO') == 'foxy':

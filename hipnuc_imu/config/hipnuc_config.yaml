@@ -24,3 +24,7 @@ IMU_publisher:
         imu_install_roll_deg: 0.0
         imu_install_pitch_deg: 0.0
         imu_install_yaw_deg: 0.0
+        installation: ""  # Empty: do not configure device. Legacy: "1,0,0,0,1,0,0,0,1"; newer: "24"
+        command_timeout_ms: 2000
+        calibration_save: false  # Explicit opt-in to save level calibration to device Flash
+        command_verification: true  # False: writes only; device execution is unverified
