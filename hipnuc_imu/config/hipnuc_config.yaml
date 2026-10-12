@@ -28,3 +28,5 @@ IMU_publisher:
         command_timeout_ms: 2000
         calibration_save: false  # Explicit opt-in to save level calibration to device Flash
         command_verification: true  # False: writes only; device execution is unverified
+        session_valid_topic: "/imu_head_session_valid"  # std_msgs/Bool; valid data received in this connection
+        yaw_reset_applied_topic: "/imu_head_yaw_reset_applied"  # std_msgs/Bool; acknowledged yaw reset in this session

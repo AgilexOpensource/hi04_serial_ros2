@@ -15,6 +15,7 @@
 #include <cctype>
 #include <atomic>
 #include <std_srvs/srv/trigger.hpp>
+#include <std_msgs/msg/bool.hpp>
 #include <geometry_msgs/msg/transform_stamped.hpp>
 #include <tf2_ros/transform_broadcaster.h>
 #include "installation_rotation.hpp"
@@ -149,6 +150,10 @@ namespace hipnuc_driver
                 command_timeout_ms = this->declare_parameter<int>("command_timeout_ms", 2000);
                 calibration_save = this->declare_parameter<bool>("calibration_save", false);
                 command_verification = this->declare_parameter<bool>("command_verification", true);
+                const auto session_valid_topic = declare_parameter<std::string>("session_valid_topic", "/imu_head_session_valid");
+                const auto yaw_reset_applied_topic = declare_parameter<std::string>("yaw_reset_applied_topic", "/imu_head_yaw_reset_applied");
+                if (session_valid_topic.empty() || yaw_reset_applied_topic.empty())
+                    throw std::invalid_argument("State topic names must not be empty");
                 if (command_timeout_ms < 100 || command_timeout_ms > 30000)
                     throw std::invalid_argument("command_timeout_ms must be 100..30000");
                 validate_installation(installation);
@@ -164,6 +169,19 @@ namespace hipnuc_driver
 				pressure_pub = this->create_publisher<sensor_msgs::msg::FluidPressure>(pressure_topic, rclcpp::SensorDataQoS());
 
                 configuration_ready.store(installation.empty());
+                const auto state_qos = rclcpp::QoS(rclcpp::KeepLast(1)).reliable().transient_local();
+                rclcpp::PublisherOptions state_options;
+                // Humble intra-process publishers only support volatile durability.
+                state_options.use_intra_process_comm = rclcpp::IntraProcessSetting::Disable;
+                session_valid_pub = create_publisher<std_msgs::msg::Bool>(session_valid_topic, state_qos, state_options);
+                yaw_reset_applied_pub = create_publisher<std_msgs::msg::Bool>(yaw_reset_applied_topic, state_qos, state_options);
+                if (session_valid_pub->get_topic_name() == std::string(yaw_reset_applied_pub->get_topic_name()))
+                    throw std::invalid_argument("State topics must resolve to distinct names");
+                publish_session_state_locked();
+                state_timer = create_wall_timer(1s, [this]() {
+                    std::lock_guard<std::mutex> lock(command_mutex);
+                    publish_session_state_locked();
+                });
                 install_in_progress.store(!installation.empty());
 				running.store(true);
 				reader_thread = std::thread([this]() {this->read_loop(); });
@@ -203,6 +221,26 @@ namespace hipnuc_driver
 
             bool active() const { return rclcpp::ok() && running.load(); }
 
+            // State is process-local, never persisted. Call with command_mutex held
+            // (or during construction before starting the reader).
+            void publish_session_state_locked()
+            {
+                std_msgs::msg::Bool msg;
+                msg.data = session_valid;
+                session_valid_pub->publish(msg);
+                msg.data = yaw_reset_applied;
+                yaw_reset_applied_pub->publish(msg);
+            }
+
+            void invalidate_session_locked()
+            {
+                ++session_generation;
+                session_valid = false;
+                yaw_reset_applied = false;
+                publish_session_state_locked();
+                command_cv.notify_all();
+            }
+
             void fail(const char *reason)
             {
                 RCLCPP_ERROR(get_logger(), "%s: %s; exiting node", serial_port.c_str(), reason);
@@ -220,6 +258,7 @@ namespace hipnuc_driver
                              serial_port.c_str(), reason.c_str());
                 if (fd >= 0) close(fd);
                 fd = -1;
+                invalidate_session_locked();
                 command_cv.notify_all();
             }
 
@@ -253,6 +292,7 @@ namespace hipnuc_driver
                         const std::string reboot = "REBOOT\r\n";
                         {
                             std::lock_guard<std::mutex> lock(command_mutex);
+                            invalidate_session_locked(); // REBOOT may not disconnect USB.
                             ok = fd >= 0 && ::write(fd, reboot.data(), reboot.size()) == static_cast<ssize_t>(reboot.size());
                         }
                         if (ok) {
@@ -330,13 +370,23 @@ namespace hipnuc_driver
                 if (std::abs(det-1) > 0.001) throw std::invalid_argument("installation must be right-handed");
             }
 
-            bool command(const std::string &text, std::string &detail) {
+            bool command(const std::string &text, std::string &detail, bool reset_yaw = false) {
                 std::unique_lock<std::mutex> lock(command_mutex);
                 if (command_fault || !running.load() || fd < 0) {
                     detail = (fd < 0 && running.load() && !command_fault)
                         ? "Serial port is disconnected"
                         : "Serial command channel unavailable; call reset_command_channel after checking device";
                     return false;
+                }
+                if (reset_yaw && !session_valid) {
+                    detail = "Yaw reset rejected: no valid IMU data in the current session";
+                    return false;
+                }
+                const auto generation = session_generation;
+                if (reset_yaw) {
+                    // A failed/unknown reset attempt must not retain an old true.
+                    yaw_reset_applied = false;
+                    publish_session_state_locked();
                 }
                 RCLCPP_INFO(get_logger(), "Serial TX: %s", text.c_str());
                 const auto rx_start = received_bytes.load();
@@ -363,11 +413,11 @@ namespace hipnuc_driver
                     return true;
                 }
                 const bool got_reply = offset == wire.size() &&
-                    command_cv.wait_until(lock, deadline, [this] {
-                        return !response.empty() || !running.load() || fd < 0;
+                    command_cv.wait_until(lock, deadline, [this, generation] {
+                        return !response.empty() || !running.load() || fd < 0 || session_generation != generation;
                     });
                 pending = false;
-                if (!got_reply || !running.load() || response.empty()) {
+                if (!got_reply || !running.load() || fd < 0 || session_generation != generation || response.empty()) {
                     command_fault = true; // An untagged late OK must never acknowledge a later command.
                     detail = "Command [" + text + "] timed out; written=" + std::to_string(offset) +
                         "/" + std::to_string(wire.size()) + ", received_bytes=" +
@@ -378,6 +428,10 @@ namespace hipnuc_driver
                     if (fd < 0) detail += " Serial port disconnected during the command.";
                     RCLCPP_ERROR(get_logger(), "%s", detail.c_str());
                     return false;
+                }
+                if (reset_yaw && response == "OK" && session_valid) {
+                    yaw_reset_applied = true;
+                    publish_session_state_locked();
                 }
                 detail = "Command [" + text + "]: " + response + query_lines;
                 RCLCPP_INFO(get_logger(), "Serial RX: %s", detail.c_str());
@@ -409,15 +463,15 @@ namespace hipnuc_driver
                 } else ascii_line.clear();
             }
 
-            void add_service(const std::string &name, const std::string &request, bool save_after_success, bool require_configuration = true) {
+            void add_service(const std::string &name, const std::string &request, bool save_after_success, bool require_configuration = true, bool reset_yaw = false) {
                 services.push_back(create_service<std_srvs::srv::Trigger>(name,
-                    [this, request, save_after_success, require_configuration](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
+                    [this, request, save_after_success, require_configuration, reset_yaw](const std::shared_ptr<std_srvs::srv::Trigger::Request>,
                                          std::shared_ptr<std_srvs::srv::Trigger::Response> result) {
                         if (require_configuration && !configuration_ready.load()) {
                             result->message = "Installation not verified; check configuration and restart node";
                             return;
                         }
-                        result->success = command(request, result->message);
+                        result->success = command(request, result->message, reset_yaw);
                         if (result->success && save_after_success) {
                             std::string detail;
                             result->success = command("SAVECONFIG", detail);
@@ -467,7 +521,7 @@ namespace hipnuc_driver
                     }));
                 add_service("~/get_version", "LOG VERSION", false, false);
                 add_service("~/get_configuration", "LOG USRCONFIG", false, false);
-                add_service("~/reset_yaw", "CONFIG ATT RST 1", false);
+                add_service("~/reset_yaw", "CONFIG ATT RST 1", false, true, true);
                 add_service("~/calibrate_level", "CONFIG ATT RST 2", calibration_save);
                 add_service("~/auto_level", "CONFIG ATT RST 3", calibration_save);
                 add_service("~/clear_level", "CONFIG ATT RST 5", calibration_save);
@@ -513,6 +567,7 @@ namespace hipnuc_driver
                         {
                             std::lock_guard<std::mutex> lock(command_mutex);
                             fd = opened;
+                            invalidate_session_locked();
                             raw = {};
                             ascii_sync_pending = false;
                             ascii_line.clear();
@@ -685,6 +740,13 @@ namespace hipnuc_driver
 							continue;
 
                         last_frame = SteadyClock::now();
+                        {
+                            std::lock_guard<std::mutex> lock(command_mutex);
+                            if (!session_valid && fd >= 0) {
+                                session_valid = true;
+                                publish_session_state_locked();
+                            }
+                        }
                         if (!confirmed) {
                             RCLCPP_INFO(get_logger(), "Connected to %s: valid IMU data received; retry count reset",
                                         serial_port.c_str());
@@ -846,6 +908,13 @@ namespace hipnuc_driver
             std::chrono::steady_clock::time_point last_ascii_received{};
             std::string response, query_lines, ascii_line;
             std::vector<rclcpp::Service<std_srvs::srv::Trigger>::SharedPtr> services;
+            // All session fields and publication ordering are protected by command_mutex.
+            bool session_valid = false;
+            bool yaw_reset_applied = false;
+            uint64_t session_generation = 0;
+            rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr session_valid_pub;
+            rclcpp::Publisher<std_msgs::msg::Bool>::SharedPtr yaw_reset_applied_pub;
+            rclcpp::TimerBase::SharedPtr state_timer;
             double wait_for_device_timeout;
             double reconnect_timeout;
             double data_timeout;
