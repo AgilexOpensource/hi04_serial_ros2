@@ -158,6 +158,14 @@ namespace hipnuc_driver
                     throw std::invalid_argument("command_timeout_ms must be 100..30000");
                 validate_installation(installation);
                 RCLCPP_INFO(this->get_logger(), "installation: %s", installation.c_str());
+                if (!installation.empty() && (install_roll != 0.0 || install_pitch != 0.0 || install_yaw != 0.0)) {
+                    RCLCPP_WARN(get_logger(),
+                                "Device installation and software IMU attitude calibration are both enabled: "
+                                "installation=[%s], software RPY (degrees)=[%g, %g, %g]. "
+                                "These rotations are applied sequentially and may duplicate installation compensation; "
+                                "check that both are intentional.",
+                                installation.c_str(), install_roll, install_pitch, install_yaw);
+                }
                 RCLCPP_INFO(this->get_logger(), "command_timeout_ms: %d", command_timeout_ms);
                 RCLCPP_INFO(this->get_logger(), "calibration_save: %d", calibration_save);
                 RCLCPP_INFO(this->get_logger(), "command_verification: %d", command_verification);
