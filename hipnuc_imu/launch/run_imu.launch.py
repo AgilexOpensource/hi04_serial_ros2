@@ -21,7 +21,7 @@ configurable_parameters = [
     {'name': 'temperature_topic',       'default': '/imu_head_temp_data',         'description': 'temperature topic name'},
     {'name': 'pressure_switch',         'default': 'false',                       'description': 'enable pressure topic'},
     {'name': 'pressure_topic',          'default': '/imu_head_pressure_data',     'description': 'pressure topic name'},
-    {'name': 'config_file',             'default': "''",                          'description': 'yaml config file'},
+    {'name': 'config_file',             'default': "''",                          'description': 'YAML config file path; absolute path recommended, relative path resolved from the launch working directory'},
     {'name': 'log_level',               'default': 'info',                        'description': 'debug log level [DEBUG|INFO|WARN|ERROR|FATAL]'},
     {'name': 'output',                  'default': 'screen',                      'description': 'pipe node output [screen|log]'},
     {'name': 'publish_tf',              'default': 'true',                        'description': 'publish IMU orientation TF'},
