@@ -54,6 +54,7 @@ add_executable(listener src/sub_spec.cpp)
 ament_target_dependencies(listener rclcpp std_msgs sensor_msgs rclcpp_components)
 
 install(TARGETS talker listener  DESTINATION lib/${PROJECT_NAME})
+install(PROGRAMS sh/reset_yaw.sh DESTINATION lib/${PROJECT_NAME})
 install(DIRECTORY launch DESTINATION share/${PROJECT_NAME})
 install(DIRECTORY
   config/
